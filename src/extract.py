@@ -2,6 +2,7 @@ import pandas as pd
 import os
 import zipfile
 import tempfile
+import shutil
 from pathlib import Path
 
 try:
@@ -34,23 +35,32 @@ def extract_from_pcap_zip(zip_path, pcap_filename=None, statistical_analysis=Tru
     zip_path = Path(zip_path)
     if not zip_path.exists():
         raise FileNotFoundError(zip_path)
+    if NFStreamer is None:
+        raise RuntimeError("NFStreamer (nfstream) is not available; check NFStream and Npcap.")
 
-    with zipfile.ZipFile(zip_path, "r") as z:
+    with tempfile.TemporaryDirectory(prefix="pcap_extract_") as tmpdir, zipfile.ZipFile(zip_path, "r") as z:
         candidates = [n for n in z.namelist() if n.lower().endswith((".pcap", ".pcapng"))]
         if not candidates:
             raise ValueError("No pcap/pcapng files found inside the zip")
         chosen = pcap_filename or candidates[0]
-        tmpdir = tempfile.mkdtemp(prefix="pcap_extract_")
+        if chosen not in candidates:
+            raise ValueError(f"PCAP member not found in archive: {chosen}")
+        member = z.getinfo(chosen)
+        if member.file_size > 200 * 1024 * 1024:
+            raise ValueError("Capture inside ZIP exceeds the 200 MB safety limit.")
         extracted_path = Path(tmpdir) / Path(chosen).name
         with z.open(chosen) as zf, open(extracted_path, "wb") as outf:
-            outf.write(zf.read())
+            signature = zf.read(4)
+            if signature not in {b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4",
+                                 b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d",
+                                 b"\x0a\x0d\x0d\x0a"}:
+                raise ValueError("ZIP member is not a valid PCAP or PCAPNG capture.")
+            outf.write(signature)
+            shutil.copyfileobj(zf, outf, length=1024 * 1024)
 
-    if NFStreamer is None:
-        raise RuntimeError("NFStreamer (nfstream) is not available in this environment")
-
-    streamer = NFStreamer(source=str(extracted_path), statistical_analysis=statistical_analysis)
-    df = streamer.to_pandas()
-    return df
+        streamer = NFStreamer(source=str(extracted_path), statistical_analysis=statistical_analysis,
+                              n_dissections=32)
+        return streamer.to_pandas()
 
 
 if __name__ == "__main__":
